@@ -109,6 +109,37 @@ class HttpAllowlistTests(unittest.TestCase):
         with self.assertRaises(AllowlistError):
             assert_request_allowed("DELETE", "https://oauth2.googleapis.com/token")
 
+    def test_rejects_dot_segments_numeric_users_ports_and_control_chars(self) -> None:
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com/v4/users/me/dataTypes/steps/dataPoints/..",
+            )
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com/v4/users/me/dataTypes/steps/dataPoints/.",
+            )
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com/v4/users/1234567890/profile",
+            )
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com:444/v4/users/me/profile",
+            )
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com/v4/users/me/profile\n",
+            )
+        assert_request_allowed(
+            "GET",
+            "https://health.googleapis.com:443/v4/users/me/profile",
+        )
+
     def test_http_client_enforces_allowlist_before_transport(self) -> None:
         transport = FakeTransport(lambda *args: json_response({"ok": True}))
         client = HttpClient(transport)

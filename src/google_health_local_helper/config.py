@@ -59,8 +59,21 @@ def save_config(data: dict, config_dir: Path | None = None) -> Path:
     directory = ensure_config_dir(config_dir)
     path = config_file_path(directory)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(tmp, CONFIG_FILE_MODE)
+    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if tmp.exists():
+        tmp.unlink()
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, CONFIG_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     tmp.replace(path)
     os.chmod(path, CONFIG_FILE_MODE)
     _assert_file_mode(path)

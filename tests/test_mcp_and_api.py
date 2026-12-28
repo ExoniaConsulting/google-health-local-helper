@@ -8,6 +8,7 @@ import unittest
 from urllib.parse import parse_qs, urlparse
 
 from google_health_local_helper.api import HealthApi
+from google_health_local_helper.errors import HelperError
 from google_health_local_helper.http_client import HttpClient, HttpResponse
 from google_health_local_helper.mcp_server import McpServer
 from google_health_local_helper.tools import call_tool, tool_definitions
@@ -76,6 +77,15 @@ class ApiClientTests(unittest.TestCase):
         self.assertEqual(query["pageSize"], ["25"])
         self.assertIn("sleep.interval.civil_end_time", query["filter"][0])
 
+    def test_rejects_dot_and_dotdot_ids(self) -> None:
+        with self.assertRaises(HelperError):
+            self.api.get_data_point("sleep", ".")
+        with self.assertRaises(HelperError):
+            self.api.get_data_point("sleep", "..")
+        with self.assertRaises(HelperError):
+            self.api.export_exercise_tcx("..")
+        self.assertEqual(self.transport.calls, [])
+
 
 class McpServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -123,9 +133,12 @@ class McpServerTests(unittest.TestCase):
         self.assertNotIn("Bearer", body)
 
     def test_stdio_framing_round_trip(self) -> None:
-        request = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
-        raw = json.dumps(request).encode("utf-8")
-        framed = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
+        ]
+        framed = ("\n".join(lines) + "\n").encode("utf-8")
         stdout = io.BytesIO()
         server = McpServer(
             store=self.store,
@@ -135,8 +148,35 @@ class McpServerTests(unittest.TestCase):
         )
         server.serve_forever()
         output = stdout.getvalue().decode("utf-8")
-        self.assertIn("Content-Length:", output)
-        self.assertIn("health_list_sleep", output)
+        self.assertNotIn("Content-Length:", output)
+        replies = [json.loads(line) for line in output.splitlines() if line]
+        self.assertEqual(len(replies), 3)
+        self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "google-health-local-helper")
+        self.assertEqual(replies[1]["result"], {})
+        names = {tool["name"] for tool in replies[2]["result"]["tools"]}
+        self.assertIn("health_list_sleep", names)
+        for line in output.splitlines():
+            self.assertNotIn("\n", line)
+
+    def test_malformed_json_returns_parse_error_and_continues(self) -> None:
+        framed = (
+            "{not-json\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+            + "\n"
+        ).encode("utf-8")
+        stdout = io.BytesIO()
+        server = McpServer(
+            store=self.store,
+            http=self.http,
+            stdin=io.BytesIO(framed),
+            stdout=stdout,
+        )
+        server.serve_forever()
+        replies = [json.loads(line) for line in stdout.getvalue().decode("utf-8").splitlines() if line]
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+        self.assertEqual(replies[0]["id"], None)
+        self.assertEqual(replies[1]["id"], 7)
+        self.assertEqual(replies[1]["result"], {})
 
     def test_unknown_tool_is_error(self) -> None:
         result = call_tool("health_write_steps", {}, HealthApi(self.store, self.http), self.store)

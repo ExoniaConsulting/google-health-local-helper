@@ -200,7 +200,7 @@ Restart Claude Desktop after saving.
 
 Add the same server to Cursor MCP settings, with command `google-health-local-helper` and args `["mcp"]`.
 
-The MCP server speaks JSON-RPC 2.0 over stdio with `Content-Length` framing. `health_connection_status` never returns tokens or secrets.
+The MCP server speaks JSON-RPC 2.0 over stdio with newline-delimited JSON framing (one compact message per line). `health_connection_status` never returns tokens or secrets.
 
 ### Tools
 

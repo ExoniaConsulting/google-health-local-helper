@@ -224,7 +224,9 @@ def _normalize_family(value: str | None) -> str | None:
 
 
 def _assert_id(value: str) -> None:
-    if not value or any(ch in value for ch in "/:?#[]@"):
+    if not value or value in {".", ".."} or any(ch in value for ch in "/:?#[]@"):
+        raise HelperError("Invalid resource identifier.", code="invalid_argument")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise HelperError("Invalid resource identifier.", code="invalid_argument")
     if len(value) > 128:
         raise HelperError("Resource identifier is too long.", code="invalid_argument")

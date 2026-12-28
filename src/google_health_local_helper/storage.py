@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import subprocess
 from typing import Protocol
 
@@ -14,6 +15,8 @@ from google_health_local_helper.constants import (
     KEYCHAIN_SERVICE,
 )
 from google_health_local_helper.errors import StorageError
+
+_SAFE_KEYCHAIN_TOKEN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class SecretStore(Protocol):
@@ -46,7 +49,12 @@ class MemorySecretStore:
 
 
 class MacOSKeychainStore:
-    """Store secrets in the login Keychain via `/usr/bin/security`."""
+    """Store secrets in the login Keychain via `/usr/bin/security`.
+
+    Secret values are passed on stdin through `security -i` as hex (`-X`), never
+    as process arguments. Updates use `-U` in place so a failed write cannot
+    wipe the existing credential.
+    """
 
     def __init__(
         self,
@@ -82,20 +90,15 @@ class MacOSKeychainStore:
 
     def set(self, account: str, value: str) -> None:
         self._require_macos()
-        # Delete first so updates replace the item. Ignore missing-item failures.
-        self.delete(account)
+        _assert_safe_keychain_token(self.service, "service")
+        _assert_safe_keychain_token(account, "account")
+        hex_value = value.encode("utf-8").hex()
+        command = (
+            f"add-generic-password -a {account} -s {self.service} -U -X {hex_value}\n"
+        )
         result = self._runner(
-            [
-                "/usr/bin/security",
-                "add-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                account,
-                "-w",
-                value,
-                "-U",
-            ],
+            ["/usr/bin/security", "-i"],
+            input=command,
             capture_output=True,
             text=True,
             check=False,
@@ -126,6 +129,11 @@ class MacOSKeychainStore:
                 "macOS Keychain is required to store OAuth secrets. "
                 "This helper does not write tokens to disk."
             )
+
+
+def _assert_safe_keychain_token(value: str, field: str) -> None:
+    if not _SAFE_KEYCHAIN_TOKEN.match(value):
+        raise StorageError(f"Refusing unsafe Keychain {field} value.")
 
 
 def default_store() -> SecretStore:

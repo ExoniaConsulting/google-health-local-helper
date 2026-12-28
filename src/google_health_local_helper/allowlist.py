@@ -8,10 +8,10 @@ from urllib.parse import urlparse
 from google_health_local_helper.constants import HEALTH_HOST, OAUTH_HOST
 from google_health_local_helper.errors import AllowlistError
 
-_USER = r"(?:me|[A-Za-z0-9-]{1,63})"
+_USER = r"me"
 _DATA_TYPE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
-_POINT_ID = r"[A-Za-z0-9._-]{1,128}"
-_DEVICE_ID = r"[A-Za-z0-9._-]{1,128}"
+_POINT_ID = r"(?!\.\.?$)[A-Za-z0-9._-]{1,128}"
+_DEVICE_ID = r"(?!\.\.?$)[A-Za-z0-9._-]{1,128}"
 
 _GET_PATHS = (
     re.compile(rf"^/v4/users/{_USER}/(?:identity|profile|settings|irnProfile)$"),
@@ -43,16 +43,20 @@ _FORBIDDEN_PATH_MARKERS = (
 
 def assert_request_allowed(method: str, url: str) -> None:
     """Raise AllowlistError unless method+URL are on the read-only allowlist."""
+    _assert_safe_url_text(url)
     parsed = urlparse(url)
     verb = method.upper()
     if parsed.scheme != "https":
         raise AllowlistError("Only HTTPS requests are allowed.")
+    if parsed.port not in (None, 443):
+        raise AllowlistError("Only HTTPS port 443 is allowed.")
     if parsed.username or parsed.password:
         raise AllowlistError("Credentials in URLs are not allowed.")
     if parsed.fragment:
         raise AllowlistError("URL fragments are not allowed.")
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
+    _assert_safe_path(path)
     if any(marker in path for marker in _FORBIDDEN_PATH_MARKERS):
         raise AllowlistError("Request path is not on the read-only allowlist.")
     if host == HEALTH_HOST:
@@ -62,6 +66,17 @@ def assert_request_allowed(method: str, url: str) -> None:
         _assert_oauth(verb, path)
         return
     raise AllowlistError("Request host is not on the allowlist.")
+
+
+def _assert_safe_url_text(url: str) -> None:
+    if not url or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise AllowlistError("URL contains control characters.")
+
+
+def _assert_safe_path(path: str) -> None:
+    for segment in path.split("/"):
+        if segment in {".", ".."}:
+            raise AllowlistError("URL path must not contain '.' or '..' segments.")
 
 
 def _assert_health(method: str, path: str) -> None:
@@ -86,7 +101,8 @@ def _assert_oauth(method: str, path: str) -> None:
 
 def assert_redirect_allowed(url: str) -> None:
     """Refuse redirects to any host that is not already allowlisted."""
+    _assert_safe_url_text(url)
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in {HEALTH_HOST, OAUTH_HOST}:
+    if parsed.scheme != "https" or parsed.port not in (None, 443) or host not in {HEALTH_HOST, OAUTH_HOST}:
         raise AllowlistError("Refusing redirect to a non-allowlisted host.")

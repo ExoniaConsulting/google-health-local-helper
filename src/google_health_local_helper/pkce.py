@@ -30,4 +30,12 @@ def generate_state() -> str:
 def states_match(expected: str, received: str | None) -> bool:
     if not expected or not received:
         return False
-    return hmac.compare_digest(expected, received)
+    try:
+        expected_bytes = expected.encode("utf-8")
+        received_bytes = received.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(expected_bytes).digest(),
+        hashlib.sha256(received_bytes).digest(),
+    )

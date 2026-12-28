@@ -1,4 +1,4 @@
-"""JSON-RPC 2.0 MCP server over stdio with Content-Length framing."""
+"""JSON-RPC 2.0 MCP server over stdio with newline-delimited JSON framing."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from google_health_local_helper.version import __version__
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "google-health-local-helper"
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
 
 
 class McpServer:
@@ -33,10 +35,20 @@ class McpServer:
 
     def serve_forever(self) -> None:
         while True:
-            message = self._read_message()
-            if message is None:
+            line = self.stdin.readline()
+            if not line:
                 return
-            response = self.handle_message(message)
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._write_message(_error_response(None, PARSE_ERROR, "Parse error"))
+                continue
+            if not isinstance(payload, dict):
+                self._write_message(_error_response(None, INVALID_REQUEST, "Invalid Request"))
+                continue
+            response = self.handle_message(payload)
             if response is not None:
                 self._write_message(response)
 
@@ -52,14 +64,7 @@ class McpServer:
             result = self._dispatch(method, message.get("params") or {})
             return {"jsonrpc": "2.0", "id": msg_id, "result": redact_obj(result)}
         except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {
-                    "code": -32000,
-                    "message": redact_text(str(exc) or "Internal error"),
-                },
-            }
+            return _error_response(msg_id, -32000, redact_text(str(exc) or "Internal error"))
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
@@ -84,34 +89,25 @@ class McpServer:
             return {}
         raise ValueError(f"Unsupported method: {method}")
 
-    def _read_message(self) -> dict[str, Any] | None:
-        headers: dict[str, str] = {}
-        while True:
-            line = self.stdin.readline()
-            if not line:
-                return None
-            if line in (b"\r\n", b"\n"):
-                break
-            decoded = line.decode("utf-8").strip()
-            if ":" in decoded:
-                key, value = decoded.split(":", 1)
-                headers[key.strip().lower()] = value.strip()
-        length = int(headers.get("content-length") or "0")
-        if length <= 0:
-            return None
-        body = self.stdin.read(length)
-        if not body:
-            return None
-        payload = json.loads(body.decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("MCP payload must be a JSON object.")
-        return payload
-
     def _write_message(self, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-        self.stdout.write(header + body)
+        # MCP stdio requires one compact JSON-RPC message per newline-terminated line.
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if "\n" in body or "\r" in body:
+            body = json.dumps(
+                _error_response(payload.get("id"), -32603, "Internal error"),
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+        self.stdout.write(body.encode("utf-8") + b"\n")
         self.stdout.flush()
+
+
+def _error_response(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": code, "message": message},
+    }
 
 
 def run_stdio_server(store: SecretStore | None = None, http: HttpClient | None = None) -> None:

@@ -24,6 +24,17 @@ ERROR_HTML = """<!doctype html>
 </body></html>
 """
 
+LOOPBACK_HANDLER_TIMEOUT_SECONDS = 10
+
+
+def sanitize_oauth_error(value: str | None) -> str:
+    """Strip control, escape, and newline characters from an OAuth error code."""
+    if not value:
+        return "unknown_error"
+    cleaned = "".join(ch for ch in value if ch.isprintable() and ch not in "\r\n\t")
+    cleaned = cleaned.replace("\x1b", "")
+    return (cleaned[:200] or "unknown_error")
+
 
 class LoopbackResult:
     def __init__(self) -> None:
@@ -57,7 +68,9 @@ class LoopbackServer:
         if not finished:
             raise AuthError("Timed out waiting for the OAuth callback.")
         if self.result.error:
-            raise AuthError(f"OAuth callback returned an error: {self.result.error}")
+            raise AuthError(
+                f"OAuth callback returned an error: {sanitize_oauth_error(self.result.error)}"
+            )
         if not states_match(self.expected_state, self.result.state):
             raise AuthError("OAuth state mismatch. Authorization was rejected.")
         if not self.result.code:
@@ -82,6 +95,12 @@ class LoopbackServer:
 
 def _make_handler(server: LoopbackServer) -> type[BaseHTTPRequestHandler]:
     class CallbackHandler(BaseHTTPRequestHandler):
+        timeout = LOOPBACK_HANDLER_TIMEOUT_SECONDS
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(LOOPBACK_HANDLER_TIMEOUT_SECONDS)
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             if parsed.path != LOOPBACK_CALLBACK_PATH:
@@ -91,14 +110,13 @@ def _make_handler(server: LoopbackServer) -> type[BaseHTTPRequestHandler]:
             error = (query.get("error") or [None])[0]
             state = (query.get("state") or [None])[0]
             code = (query.get("code") or [None])[0]
+            # Ignore stray or forged callbacks so they cannot abort the real wait.
+            if not states_match(server.expected_state, state):
+                self._write(400, ERROR_HTML)
+                return
             server.result.state = state
             if error:
-                server.result.error = error
-                self._write(400, ERROR_HTML)
-                server.result.event.set()
-                return
-            if not states_match(server.expected_state, state):
-                server.result.error = "state_mismatch"
+                server.result.error = sanitize_oauth_error(error)
                 self._write(400, ERROR_HTML)
                 server.result.event.set()
                 return

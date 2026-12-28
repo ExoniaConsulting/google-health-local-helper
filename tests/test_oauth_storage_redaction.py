@@ -12,7 +12,7 @@ from unittest import mock
 
 from google_health_local_helper.cli import main
 from google_health_local_helper.config import load_config, save_config
-from google_health_local_helper.errors import AuthError, ConfigError, ScopeError
+from google_health_local_helper.errors import AuthError, ConfigError, ScopeError, StorageError
 from google_health_local_helper.http_client import HttpClient, HttpResponse
 from google_health_local_helper.oauth import (
     authorization_status,
@@ -20,7 +20,7 @@ from google_health_local_helper.oauth import (
     refresh_access_token,
 )
 from google_health_local_helper.redaction import contains_secret_material, redact_obj, redact_text
-from google_health_local_helper.storage import MemorySecretStore, load_tokens, save_tokens
+from google_health_local_helper.storage import MacOSKeychainStore, MemorySecretStore, load_tokens, save_tokens
 from tests.fakes import FakeTransport, authorized_store, json_response
 
 
@@ -64,6 +64,54 @@ class StorageAndConfigTests(unittest.TestCase):
             self.assertTrue(result["imported"])
             stored = json.loads(store.get("oauth-client") or "{}")
             self.assertEqual(stored["client_secret"], "desktop-secret")
+
+    def test_config_temp_file_created_with_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "cfg"
+            save_config({"helper_version": "1.0.0"}, config_dir)
+            tmp_path = config_dir / "config.json.tmp"
+            self.assertFalse(tmp_path.exists())
+            self.assertEqual((config_dir / "config.json").stat().st_mode & 0o777, 0o600)
+
+
+class KeychainStoreTests(unittest.TestCase):
+    def test_set_passes_secret_on_stdin_not_argv_and_does_not_delete_first(self) -> None:
+        calls: list[tuple[list[str], dict]] = []
+
+        def runner(args, **kwargs):
+            calls.append((list(args), dict(kwargs)))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        store = MacOSKeychainStore(runner=runner)
+        secret = "ya29.SUPER_SECRET_TOKEN_VALUE"
+        with mock.patch.object(store, "available", return_value=True):
+            store.set("oauth-tokens", secret)
+
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(args, ["/usr/bin/security", "-i"])
+        joined_argv = " ".join(args)
+        self.assertNotIn(secret, joined_argv)
+        self.assertNotIn("-w", args)
+        stdin_payload = kwargs.get("input") or ""
+        self.assertIn(secret.encode("utf-8").hex(), stdin_payload)
+        self.assertIn("-U", stdin_payload)
+        self.assertNotIn("delete-generic-password", stdin_payload)
+        self.assertFalse(any("delete-generic-password" in call[0] for call in calls))
+
+    def test_failed_update_does_not_delete_existing_secret(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(args, **kwargs):
+            calls.append(list(args))
+            return mock.Mock(returncode=1, stdout="", stderr="fail")
+
+        store = MacOSKeychainStore(runner=runner)
+        with mock.patch.object(store, "available", return_value=True):
+            with self.assertRaises(StorageError):
+                store.set("oauth-tokens", "1//REFRESH_TOKEN_VALUE")
+        self.assertEqual(calls, [["/usr/bin/security", "-i"]])
+        self.assertFalse(any("delete-generic-password" in arg for call in calls for arg in call))
 
 
 class TokenRefreshTests(unittest.TestCase):

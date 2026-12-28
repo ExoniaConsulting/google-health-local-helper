@@ -135,6 +135,11 @@ class HttpAllowlistTests(unittest.TestCase):
                 "GET",
                 "https://health.googleapis.com/v4/users/me/profile\n",
             )
+        with self.assertRaises(AllowlistError):
+            assert_request_allowed(
+                "GET",
+                "https://health.googleapis.com:abc/v4/users/me/profile",
+            )
         assert_request_allowed(
             "GET",
             "https://health.googleapis.com:443/v4/users/me/profile",

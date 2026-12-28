@@ -48,7 +48,11 @@ def assert_request_allowed(method: str, url: str) -> None:
     verb = method.upper()
     if parsed.scheme != "https":
         raise AllowlistError("Only HTTPS requests are allowed.")
-    if parsed.port not in (None, 443):
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise AllowlistError("URL port is malformed.") from exc
+    if port not in (None, 443):
         raise AllowlistError("Only HTTPS port 443 is allowed.")
     if parsed.username or parsed.password:
         raise AllowlistError("Credentials in URLs are not allowed.")
@@ -104,5 +108,9 @@ def assert_redirect_allowed(url: str) -> None:
     _assert_safe_url_text(url)
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or parsed.port not in (None, 443) or host not in {HEALTH_HOST, OAUTH_HOST}:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise AllowlistError("Refusing redirect to a non-allowlisted host.") from exc
+    if parsed.scheme != "https" or port not in (None, 443) or host not in {HEALTH_HOST, OAUTH_HOST}:
         raise AllowlistError("Refusing redirect to a non-allowlisted host.")

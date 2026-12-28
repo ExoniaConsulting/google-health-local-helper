@@ -20,7 +20,15 @@ from google_health_local_helper.oauth import (
     refresh_access_token,
 )
 from google_health_local_helper.redaction import contains_secret_material, redact_obj, redact_text
-from google_health_local_helper.storage import MacOSKeychainStore, MemorySecretStore, load_tokens, save_tokens
+from google_health_local_helper.scopes import REQUESTED_SCOPES
+from google_health_local_helper.storage import (
+    MacOSKeychainStore,
+    MemorySecretStore,
+    load_json,
+    load_tokens,
+    save_json,
+    save_tokens,
+)
 from tests.fakes import FakeTransport, authorized_store, json_response
 
 
@@ -74,44 +82,68 @@ class StorageAndConfigTests(unittest.TestCase):
             self.assertEqual((config_dir / "config.json").stat().st_mode & 0o777, 0o600)
 
 
+class RecordingKeychainBackend:
+    def __init__(self) -> None:
+        self.data: dict[tuple[str, str], str] = {}
+        self.ops: list[tuple[str, str]] = []
+        self.fail_next_set = False
+
+    def get(self, service: str, account: str) -> str | None:
+        self.ops.append(("get", account))
+        return self.data.get((service, account))
+
+    def set(self, service: str, account: str, value: str) -> None:
+        self.ops.append(("set", account))
+        if self.fail_next_set:
+            self.fail_next_set = False
+            raise StorageError("Unable to store a secret in the macOS Keychain.")
+        self.data[(service, account)] = value
+
+    def delete(self, service: str, account: str) -> None:
+        self.ops.append(("delete", account))
+        self.data.pop((service, account), None)
+
+
 class KeychainStoreTests(unittest.TestCase):
-    def test_set_passes_secret_on_stdin_not_argv_and_does_not_delete_first(self) -> None:
-        calls: list[tuple[list[str], dict]] = []
-
-        def runner(args, **kwargs):
-            calls.append((list(args), dict(kwargs)))
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        store = MacOSKeychainStore(runner=runner)
+    def test_set_does_not_use_subprocess_or_delete_before_write(self) -> None:
+        backend = RecordingKeychainBackend()
+        store = MacOSKeychainStore(backend=backend)
         secret = "ya29.SUPER_SECRET_TOKEN_VALUE"
-        with mock.patch.object(store, "available", return_value=True):
-            store.set("oauth-tokens", secret)
-
-        self.assertEqual(len(calls), 1)
-        args, kwargs = calls[0]
-        self.assertEqual(args, ["/usr/bin/security", "-i"])
-        joined_argv = " ".join(args)
-        self.assertNotIn(secret, joined_argv)
-        self.assertNotIn("-w", args)
-        stdin_payload = kwargs.get("input") or ""
-        self.assertIn(secret.encode("utf-8").hex(), stdin_payload)
-        self.assertIn("-U", stdin_payload)
-        self.assertNotIn("delete-generic-password", stdin_payload)
-        self.assertFalse(any("delete-generic-password" in call[0] for call in calls))
+        store.set("oauth-tokens", secret)
+        store.set("oauth-tokens", secret + "-updated")
+        self.assertEqual(store.get("oauth-tokens"), secret + "-updated")
+        self.assertEqual([op[0] for op in backend.ops], ["set", "set", "get"])
+        self.assertFalse(any(op[0] == "delete" for op in backend.ops))
 
     def test_failed_update_does_not_delete_existing_secret(self) -> None:
-        calls: list[list[str]] = []
+        backend = RecordingKeychainBackend()
+        store = MacOSKeychainStore(backend=backend)
+        store.set("oauth-tokens", "1//REFRESH_TOKEN_VALUE")
+        backend.fail_next_set = True
+        with self.assertRaises(StorageError):
+            store.set("oauth-tokens", "1//NEW_REFRESH_TOKEN")
+        self.assertEqual(store.get("oauth-tokens"), "1//REFRESH_TOKEN_VALUE")
+        self.assertFalse(any(op[0] == "delete" for op in backend.ops))
 
-        def runner(args, **kwargs):
-            calls.append(list(args))
-            return mock.Mock(returncode=1, stdout="", stderr="fail")
-
-        store = MacOSKeychainStore(runner=runner)
-        with mock.patch.object(store, "available", return_value=True):
-            with self.assertRaises(StorageError):
-                store.set("oauth-tokens", "1//REFRESH_TOKEN_VALUE")
-        self.assertEqual(calls, [["/usr/bin/security", "-i"]])
-        self.assertFalse(any("delete-generic-password" in arg for call in calls for arg in call))
+    def test_large_token_payload_round_trips_without_truncation(self) -> None:
+        backend = RecordingKeychainBackend()
+        store = MacOSKeychainStore(backend=backend)
+        payload = {
+            "access_token": "ya29." + ("A" * 3072),
+            "refresh_token": "1//" + ("B" * 1024),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "expiry": 9_999_999_999,
+            "scopes": list(REQUESTED_SCOPES),
+        }
+        save_json(store, "oauth-tokens", payload)
+        raw = store.get("oauth-tokens") or ""
+        self.assertGreaterEqual(len(raw.encode("utf-8")), 4096)
+        self.assertTrue(raw.isascii())
+        loaded = load_json(store, "oauth-tokens")
+        self.assertEqual(loaded, payload)
+        self.assertEqual(loaded["access_token"], payload["access_token"])
+        self.assertEqual(len(loaded["scopes"]), 10)
 
 
 class TokenRefreshTests(unittest.TestCase):

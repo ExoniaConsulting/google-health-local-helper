@@ -29,7 +29,11 @@ def run_doctor(store: SecretStore, config_dir: Path | None = None) -> dict:
 
     keychain = MacOSKeychainStore()
     if platform.system() == "Darwin":
-        add("macos_keychain", keychain.available(), "Keychain CLI available" if keychain.available() else "Keychain CLI missing")
+        add(
+            "macos_keychain",
+            keychain.available(),
+            "Security.framework Keychain available" if keychain.available() else "Security.framework Keychain missing",
+        )
     else:
         add("macos_keychain", True, "Skipped on non-macOS; production installs require Darwin Keychain.")
 

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import platform
 import re
-import subprocess
 from typing import Protocol
 
 from google_health_local_helper.constants import (
@@ -15,6 +13,7 @@ from google_health_local_helper.constants import (
     KEYCHAIN_SERVICE,
 )
 from google_health_local_helper.errors import StorageError
+from google_health_local_helper.keychain_macos import MacOSSecurityBackend
 
 _SAFE_KEYCHAIN_TOKEN = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -27,6 +26,14 @@ class SecretStore(Protocol):
     def delete(self, account: str) -> None: ...
 
     def available(self) -> bool: ...
+
+
+class KeychainBackend(Protocol):
+    def get(self, service: str, account: str) -> str | None: ...
+
+    def set(self, service: str, account: str, value: str) -> None: ...
+
+    def delete(self, service: str, account: str) -> None: ...
 
 
 class MemorySecretStore:
@@ -49,79 +56,51 @@ class MemorySecretStore:
 
 
 class MacOSKeychainStore:
-    """Store secrets in the login Keychain via `/usr/bin/security`.
+    """Store secrets in the login Keychain via Security.framework.
 
-    Secret values are passed on stdin through `security -i` as hex (`-X`), never
-    as process arguments. Updates use `-U` in place so a failed write cannot
-    wipe the existing credential.
+    Secrets never appear in process arguments. Writes update an existing item
+    in place and add only when the item is missing, so a failed write cannot
+    wipe the stored credential. Payload size is not limited by `security -i`.
     """
 
     def __init__(
         self,
         service: str = KEYCHAIN_SERVICE,
-        runner: object | None = None,
+        backend: KeychainBackend | None = None,
     ) -> None:
         self.service = service
-        self._runner = runner or subprocess.run
+        self._backend = backend
 
     def available(self) -> bool:
-        return platform.system() == "Darwin" and os.path.exists("/usr/bin/security")
+        if self._backend is not None:
+            return True
+        return platform.system() == "Darwin"
 
     def get(self, account: str) -> str | None:
         self._require_macos()
-        result = self._runner(
-            [
-                "/usr/bin/security",
-                "find-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                account,
-                "-w",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            return None
-        value = (result.stdout or "").rstrip("\n")
-        return value or None
+        _assert_safe_keychain_token(self.service, "service")
+        _assert_safe_keychain_token(account, "account")
+        return self._get_backend().get(self.service, account)
 
     def set(self, account: str, value: str) -> None:
         self._require_macos()
         _assert_safe_keychain_token(self.service, "service")
         _assert_safe_keychain_token(account, "account")
-        hex_value = value.encode("utf-8").hex()
-        command = (
-            f"add-generic-password -a {account} -s {self.service} -U -X {hex_value}\n"
-        )
-        result = self._runner(
-            ["/usr/bin/security", "-i"],
-            input=command,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise StorageError("Unable to store a secret in the macOS Keychain.")
+        if not isinstance(value, str) or value == "":
+            raise StorageError("Refusing to store an empty Keychain secret.")
+        self._get_backend().set(self.service, account, value)
 
     def delete(self, account: str) -> None:
         if not self.available():
             return
-        self._runner(
-            [
-                "/usr/bin/security",
-                "delete-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                account,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        _assert_safe_keychain_token(self.service, "service")
+        _assert_safe_keychain_token(account, "account")
+        self._get_backend().delete(self.service, account)
+
+    def _get_backend(self) -> KeychainBackend:
+        if self._backend is None:
+            self._backend = MacOSSecurityBackend()
+        return self._backend
 
     def _require_macos(self) -> None:
         if not self.available():
@@ -146,7 +125,7 @@ def default_store() -> SecretStore:
 
 
 def save_json(store: SecretStore, account: str, payload: dict) -> None:
-    store.set(account, json.dumps(payload, separators=(",", ":")))
+    store.set(account, json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
 
 
 def load_json(store: SecretStore, account: str) -> dict | None:

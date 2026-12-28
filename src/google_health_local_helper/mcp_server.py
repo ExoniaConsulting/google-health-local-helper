@@ -17,6 +17,7 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "google-health-local-helper"
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
+MAX_MCP_LINE_BYTES = 1 * 1024 * 1024
 
 
 class McpServer:
@@ -35,8 +36,12 @@ class McpServer:
 
     def serve_forever(self) -> None:
         while True:
-            line = self.stdin.readline()
-            if not line:
+            try:
+                line = self._read_capped_line()
+            except _LineTooLong:
+                self._write_message(_error_response(None, INVALID_REQUEST, "Request too large"))
+                continue
+            if line is None:
                 return
             if not line.strip():
                 continue
@@ -51,6 +56,22 @@ class McpServer:
             response = self.handle_message(payload)
             if response is not None:
                 self._write_message(response)
+
+    def _read_capped_line(self) -> bytes | None:
+        line = self.stdin.readline(MAX_MCP_LINE_BYTES + 1)
+        if not line:
+            return None
+        if len(line) > MAX_MCP_LINE_BYTES:
+            if not line.endswith(b"\n"):
+                self._drain_line()
+            raise _LineTooLong
+        return line
+
+    def _drain_line(self) -> None:
+        while True:
+            chunk = self.stdin.readline(MAX_MCP_LINE_BYTES + 1)
+            if not chunk or chunk.endswith(b"\n"):
+                return
 
     def handle_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
         method = message.get("method")
@@ -100,6 +121,10 @@ class McpServer:
             )
         self.stdout.write(body.encode("utf-8") + b"\n")
         self.stdout.flush()
+
+
+class _LineTooLong(Exception):
+    """Raised when a stdio frame exceeds MAX_MCP_LINE_BYTES."""
 
 
 def _error_response(msg_id: Any, code: int, message: str) -> dict[str, Any]:

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 from google_health_local_helper.api import HealthApi
 from google_health_local_helper.errors import HelperError
 from google_health_local_helper.http_client import HttpClient, HttpResponse
-from google_health_local_helper.mcp_server import McpServer
+from google_health_local_helper.mcp_server import MAX_MCP_LINE_BYTES, McpServer
 from google_health_local_helper.tools import call_tool, tool_definitions
 from tests.fakes import FakeTransport, authorized_store, json_response, path_of
 
@@ -176,6 +176,22 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(replies[0]["error"]["code"], -32700)
         self.assertEqual(replies[0]["id"], None)
         self.assertEqual(replies[1]["id"], 7)
+        self.assertEqual(replies[1]["result"], {})
+
+    def test_oversized_stdio_line_is_rejected_and_server_continues(self) -> None:
+        oversized = b"x" * (MAX_MCP_LINE_BYTES + 8) + b"\n"
+        ping = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}).encode("utf-8") + b"\n"
+        stdout = io.BytesIO()
+        server = McpServer(
+            store=self.store,
+            http=self.http,
+            stdin=io.BytesIO(oversized + ping),
+            stdout=stdout,
+        )
+        server.serve_forever()
+        replies = [json.loads(line) for line in stdout.getvalue().decode("utf-8").splitlines() if line]
+        self.assertEqual(replies[0]["error"]["code"], -32600)
+        self.assertEqual(replies[1]["id"], 3)
         self.assertEqual(replies[1]["result"], {})
 
     def test_unknown_tool_is_error(self) -> None:

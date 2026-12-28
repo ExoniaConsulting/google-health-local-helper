@@ -1,0 +1,28 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Local secrets and OAuth downloads — never commit
+client_secret*.json
+token.json
+*.pem
+.env
+.env.*
+
+# Editor
+.idea/
+.vscode/
+*.swp
+.DS_Store
